@@ -21,7 +21,12 @@ import {
 } from '../components/SignerFields'
 import SignerConflictWarning from '../components/SignerConflictWarning'
 import { SpreadField } from '../components/SettingsForm'
-import type { Corridor, Spread } from '../types'
+import type {
+  Corridor,
+  RfqAccessStatus,
+  RfqEnrollment,
+  Spread,
+} from '../types'
 
 /** Sentinel corridor id for the "enter your own" option in the picker. */
 const CUSTOM = '__custom__'
@@ -159,6 +164,18 @@ export default function AddBot({ rfqDefault = false }: { rfqDefault?: boolean })
   // Name step: contact details for the venue access request. Held here for the
   // one-click Connect that follows the wallet step.
   const [contact, setContact] = useState({ email: '', whatsapp: '' })
+  // After create the wizard keeps going instead of leaving for the bot page.
+  // The create note and the Permit2 flag ride along to the end.
+  const [createdBot, setCreatedBot] = useState<string | null>(null)
+  const [createNote, setCreateNote] = useState<string | null>(null)
+  const [needsPermit2, setNeedsPermit2] = useState(false)
+  // The one-click Connect: registers the wallet with the venue, then files the
+  // access request with the contact details from the Name step.
+  const [connecting, setConnecting] = useState(false)
+  const [connectError, setConnectError] = useState<string | null>(null)
+  const [enrollment, setEnrollment] = useState<RfqEnrollment | null>(null)
+  const [accessStatus, setAccessStatus] = useState<RfqAccessStatus | null>(null)
+  const [accessMessage, setAccessMessage] = useState<string | null>(null)
 
   useEffect(() => {
     api
@@ -260,14 +277,14 @@ export default function AddBot({ rfqDefault = false }: { rfqDefault?: boolean })
       })
       // Clear the secret from component state the moment it's no longer needed.
       setSigner(emptySigner)
-      navigate(botPath(res.bot.name, res.needsPermit2Approval ? 'tools' : 'settings'), {
-        state: {
-          note: res.message,
-          // From the create API — not `bot.running`. Docker can report running
-          // before the bot's Permit2 preflight finishes (and fails).
-          needsPermit2: res.needsPermit2Approval,
-        },
-      })
+      // Don't leave for the bot page yet: the wizard connects the bot to
+      // Textile itself next.
+      setCreatedBot(res.bot.name)
+      setCreateNote(res.message)
+      // From the create API — not `bot.running`. Docker can report running
+      // before the bot's Permit2 preflight finishes (and fails).
+      setNeedsPermit2(res.needsPermit2Approval)
+      setStep(5)
     } catch (e) {
       setError(e instanceof ApiError ? e.message : String(e))
     } finally {
@@ -275,18 +292,54 @@ export default function AddBot({ rfqDefault = false }: { rfqDefault?: boolean })
     }
   }
 
+  /**
+   * One click: register the wallet with the venue (Connect), then file the
+   * access request with the contact details. Two existing panel routes behind
+   * one button. If the request fails after a successful enroll, the enrollment
+   * is kept and Retry runs both again — enroll is a reconnect, so it's safe.
+   */
+  async function connect() {
+    if (!createdBot) return
+    setConnecting(true)
+    setConnectError(null)
+    try {
+      const enrolled = await api.enrollRfq(createdBot)
+      setEnrollment(enrolled.enrollment ?? null)
+      if (enrolled.accessStatus) setAccessStatus(enrolled.accessStatus)
+      const access = await api.requestRfqAccess(createdBot, {
+        contactEmail: contact.email.trim() || undefined,
+        contactWhatsapp: contact.whatsapp.trim() || undefined,
+      })
+      setAccessStatus(access.accessStatus)
+      setAccessMessage(access.message)
+      if (access.enrollment) setEnrollment(access.enrollment)
+    } catch (e) {
+      setConnectError(e instanceof ApiError ? e.message : String(e))
+    } finally {
+      setConnecting(false)
+    }
+  }
+
+  /** Leave the wizard for the bot's page, carrying the create note along. */
+  function finish() {
+    if (!createdBot) return
+    navigate(botPath(createdBot, needsPermit2 ? 'tools' : 'settings'), {
+      state: { note: createNote, needsPermit2 },
+    })
+  }
+
   return (
     <div className="space-y-4">
       <h1 className="text-xl font-bold">Add a bot</h1>
       {rfqDefault && (
         <p className="text-sm text-muted">
-          New bots quote Swap via RFQ, not the public ladder. After create,
-          open Settings and connect the bot to Textile before starting it.
+          New bots quote Swap via RFQ, not the public ladder. The wizard
+          connects the bot to Textile and files your access request for you.
         </p>
       )}
       <Steps
         current={step}
-        labels={['Corridor', 'Spread', 'Sources', 'Name', 'Wallet']}
+        labels={['Corridor', 'Spread', 'Sources', 'Name', 'Wallet', 'Connect']}
       />
 
       {step === 0 && !editingCustom && (
@@ -652,9 +705,9 @@ export default function AddBot({ rfqDefault = false }: { rfqDefault?: boolean })
 
             {rfqDefault ? (
               <p className="text-xs text-faint">
-                Created stopped. Connect it to Textile on Settings, then
-                approve Permit2, then Start. Starting before Connect quotes
-                nothing.
+                Created stopped. Next, the wizard connects it to Textile. It
+                starts quoting once Textile approves the request and the
+                wallet is funded.
               </p>
             ) : (
               <>
@@ -686,6 +739,67 @@ export default function AddBot({ rfqDefault = false }: { rfqDefault?: boolean })
               >
                 Create
               </Button>
+            </div>
+          </div>
+        </Card>
+      )}
+
+      {step === 5 && (
+        <Card title="Connect to Textile">
+          <div className="space-y-4">
+            <p className="text-sm text-muted">
+              One click. Registers this bot&apos;s funding wallet with the venue
+              and saves the credential, then files your access request with the
+              contact details you gave. You never paste an id or key. Textile
+              still has to approve the request before the bot receives Swap
+              quotes.
+            </p>
+            {createdBot && (
+              <p className="text-xs text-faint">
+                Bot <span className="font-mono">{createdBot}</span> is created.
+                {createNote ? ` ${createNote}` : ''}
+              </p>
+            )}
+            {enrollment && (
+              <Banner tone={enrollment.flagged ? 'warning' : 'success'}>
+                Connected as{' '}
+                <span className="font-mono">{enrollment.makerSlug}</span>
+                {enrollment.corridors.length > 0
+                  ? ` · corridors: ${enrollment.corridors.join(', ')}`
+                  : ' · no corridor assigned yet'}
+                {enrollment.flagged
+                  ? '. This maker is flagged: no Swap quotes until Textile unflags you.'
+                  : ''}
+              </Banner>
+            )}
+            {accessStatus && (
+              <Banner tone={accessTone(accessStatus)}>
+                {accessCopy(accessStatus)}
+                {accessMessage ? ` ${accessMessage}` : ''}
+              </Banner>
+            )}
+            {connectError && <Banner tone="danger">{connectError}</Banner>}
+            <div className="flex items-center justify-between">
+              <button
+                type="button"
+                className="text-xs text-muted underline"
+                onClick={finish}
+              >
+                Skip for now (connect later from Settings)
+              </button>
+              {accessStatus && !connectError ? (
+                <Button variant="primary" onClick={finish}>
+                  Continue
+                </Button>
+              ) : (
+                <Button
+                  variant="primary"
+                  busy={connecting}
+                  onClick={() => void connect()}
+                >
+                  {connectError ? 'Retry' : 'Connect to Textile'}
+                </Button>
+              )}
             </div>
           </div>
         </Card>
@@ -879,6 +993,34 @@ function SourcePicker({
       </div>
     </Field>
   )
+}
+
+function accessTone(
+  status: RfqAccessStatus,
+): 'info' | 'success' | 'warning' | 'danger' {
+  switch (status) {
+    case 'APPROVED':
+      return 'success'
+    case 'PENDING':
+      return 'info'
+    case 'REJECTED':
+      return 'danger'
+    default:
+      return 'warning'
+  }
+}
+
+function accessCopy(status: RfqAccessStatus): string {
+  switch (status) {
+    case 'APPROVED':
+      return 'Access approved: this bot will receive Swap quotes.'
+    case 'PENDING':
+      return 'Access requested. Textile is reviewing it; the bot goes live once approved.'
+    case 'REJECTED':
+      return 'Access was declined. Contact Textile before continuing.'
+    default:
+      return 'Access not requested yet.'
+  }
 }
 
 function Steps({ current, labels }: { current: number; labels: string[] }) {
