@@ -72,8 +72,19 @@ export default function SettingsForm({
       .settings(bot.name, activePool)
       .then((s) => {
         if (cancelled) return
-        setLoaded(s)
-        setDraft(s)
+        // New RFQ-only bots default to answering Swap quotes, so the operator
+        // can skip ticking the box and go straight to Connect. Display-only:
+        // nothing persists until Connect writes the [rfq] block with the venue
+        // credential (a fresh bot has no maker id to enable against). Seeding
+        // both loaded and draft keeps the form clean rather than dirty. Only on
+        // this initial load — later refreshes reflect what the operator chose.
+        const connected = s.rfqApiKeySet && s.rfqMakerId.trim() !== ''
+        const seeded =
+          s.rfqDefaultUnlocked && !connected && !s.rfqEnabled
+            ? { ...s, rfqEnabled: true }
+            : s
+        setLoaded(seeded)
+        setDraft(seeded)
       })
       .catch((e) => {
         if (!cancelled) setLoadError(e instanceof ApiError ? e.message : String(e))
