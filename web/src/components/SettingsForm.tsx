@@ -655,7 +655,8 @@ function CorridorsCard({
   )
 }
 
-function SpreadField({
+// Exported so the add-bot wizard's Spread step is literally this field.
+export function SpreadField({
   label,
   hint,
   value,

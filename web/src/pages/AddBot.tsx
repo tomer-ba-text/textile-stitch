@@ -20,7 +20,8 @@ import {
   type SignerState,
 } from '../components/SignerFields'
 import SignerConflictWarning from '../components/SignerConflictWarning'
-import type { Corridor } from '../types'
+import { SpreadField } from '../components/SettingsForm'
+import type { Corridor, Spread } from '../types'
 
 /** Sentinel corridor id for the "enter your own" option in the picker. */
 const CUSTOM = '__custom__'
@@ -48,7 +49,27 @@ const emptyCustom: CustomState = {
   feedUrl: '',
 }
 
-const isAddress = (s: string) => /^0x[0-9a-fA-F]{40}$/.test(s.trim())
+/** The Sources step: a default per source, or the operator's own URL. */
+interface SourcesState {
+  feedMode: 'default' | 'own'
+  /** Textile's feed for this corridor, from the template. Empty for custom. */
+  feedDefault: string
+  feedUrl: string
+  rpcMode: 'default' | 'own'
+  rpcDefault: string
+  rpcUrl: string
+}
+
+const emptySources: SourcesState = {
+  feedMode: 'default',
+  feedDefault: '',
+  feedUrl: '',
+  rpcMode: 'default',
+  rpcDefault: '',
+  rpcUrl: '',
+}
+
+const isAddress =(s: string) => /^0x[0-9a-fA-F]{40}$/.test(s.trim())
 const isHttpUrl = (s: string) => /^https?:\/\/\S+$/i.test(s.trim())
 const decimalsOk = (s: string) => {
   const n = Number(s)
@@ -125,6 +146,19 @@ export default function AddBot({ rfqDefault = false }: { rfqDefault?: boolean })
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const [showTemplate, setShowTemplate] = useState(false)
+  // Spread step: pre-filled from the corridor's template, editable here so the
+  // operator sets it at create instead of discovering it later in Settings.
+  const [spreads, setSpreads] = useState<{ buy: Spread; sell: Spread }>({
+    buy: { kind: 'bps', value: '1' },
+    sell: { kind: 'bps', value: '1' },
+  })
+  // Sources step: Textile's defaults for this corridor, or the operator's own.
+  // An explicit choice on purpose — independent price sources make the venue
+  // more robust, so the default is offered, not assumed.
+  const [sources, setSources] = useState<SourcesState>(emptySources)
+  // Name step: contact details for the venue access request. Held here for the
+  // one-click Connect that follows the wallet step.
+  const [contact, setContact] = useState({ email: '', whatsapp: '' })
 
   useEffect(() => {
     api
@@ -138,6 +172,33 @@ export default function AddBot({ rfqDefault = false }: { rfqDefault?: boolean })
       })
       .catch((e) => setLoadError(e instanceof ApiError ? e.message : String(e)))
   }, [])
+
+  // Re-seed the Spread and Sources steps from whichever template is in play:
+  // the picked corridor's, the imported toml, or (custom fields) the operator's
+  // own RPC/feed, which are then shown as "my own" rather than a default.
+  useEffect(() => {
+    const catalog = corridors?.find((c) => c.id === corridorId)
+    const isCustomFields = corridorId === CUSTOM && customMode === 'fields'
+    const template =
+      corridorId === CUSTOM
+        ? customMode === 'toml'
+          ? importedToml
+          : ''
+        : (catalog?.tomlTemplate ?? '')
+    const d = defaultsFromToml(template)
+    setSpreads({
+      buy: { kind: 'bps', value: d.buyBps ?? '1' },
+      sell: { kind: 'bps', value: d.sellBps ?? '1' },
+    })
+    setSources({
+      feedMode: isCustomFields ? 'own' : 'default',
+      feedDefault: isCustomFields ? '' : (d.feedUrl ?? ''),
+      feedUrl: isCustomFields ? custom.feedUrl : '',
+      rpcMode: isCustomFields ? 'own' : 'default',
+      rpcDefault: isCustomFields ? '' : (d.rpcUrl ?? ''),
+      rpcUrl: isCustomFields ? custom.rpcUrl : '',
+    })
+  }, [corridors, corridorId, customMode, importedToml, custom.feedUrl, custom.rpcUrl])
 
   if (loadError && !corridors) return <ErrorState error={loadError} />
   if (!corridors) return <Loading what="the corridor list" />
@@ -188,6 +249,12 @@ export default function AddBot({ rfqDefault = false }: { rfqDefault?: boolean })
             ? { toml: importedToml }
             : { custom: buildCustom(custom) }
           : { corridorId }),
+        // Wizard overrides, applied to the template on the server before it is
+        // written — one atomic create, never a half-configured bot.
+        buySpreadBps: spreads.buy.value.trim(),
+        sellSpreadBps: spreads.sell.value.trim(),
+        ...(sources.rpcMode === 'own' ? { rpcUrl: sources.rpcUrl.trim() } : {}),
+        ...(sources.feedMode === 'own' ? { feedUrl: sources.feedUrl.trim() } : {}),
         start: rfqDefault ? false : start,
         signer: buildSigner(signer),
       })
@@ -217,7 +284,10 @@ export default function AddBot({ rfqDefault = false }: { rfqDefault?: boolean })
           open Settings and connect the bot to Textile before starting it.
         </p>
       )}
-      <Steps current={step} labels={['Corridor', 'Name', 'Wallet']} />
+      <Steps
+        current={step}
+        labels={['Corridor', 'Spread', 'Sources', 'Name', 'Wallet']}
+      />
 
       {step === 0 && !editingCustom && (
         <Card title="Which corridor should it quote?">
@@ -448,6 +518,81 @@ export default function AddBot({ rfqDefault = false }: { rfqDefault?: boolean })
       )}
 
       {step === 1 && (
+        <Card title="Spreads">
+          <p className="text-sm text-muted">
+            How far from the mid the bot quotes. Pre-filled with this
+            corridor&apos;s default; you can change it later in Settings.
+          </p>
+          <div className="mt-4 grid grid-cols-1 gap-4 sm:grid-cols-2">
+            <SpreadField
+              label="Buy spread"
+              hint="How far below the mid the bot bids."
+              value={spreads.buy}
+              disabled={false}
+              onChange={(v) => setSpreads({ ...spreads, buy: v })}
+            />
+            <SpreadField
+              label="Sell spread"
+              hint="How far above the mid the bot asks."
+              value={spreads.sell}
+              disabled={false}
+              onChange={(v) => setSpreads({ ...spreads, sell: v })}
+            />
+          </div>
+          <div className="mt-4 flex justify-between">
+            <Button onClick={() => setStep(0)}>Back</Button>
+            <Button
+              variant="primary"
+              onClick={() => setStep(2)}
+              disabled={!spreadsOk(spreads)}
+            >
+              Next
+            </Button>
+          </div>
+        </Card>
+      )}
+
+      {step === 2 && (
+        <Card title="Price feed and RPC">
+          <p className="text-sm text-muted">
+            Use Textile&apos;s defaults for this corridor, or bring your own.
+            Independent price sources make the market stronger, so this is a
+            choice, not a hidden setting.
+          </p>
+          <div className="mt-4 space-y-5">
+            <SourcePicker
+              label="Price feed"
+              hint="Where the bot reads the mid it quotes around."
+              mode={sources.feedMode}
+              defaultUrl={sources.feedDefault}
+              url={sources.feedUrl}
+              onMode={(feedMode) => setSources({ ...sources, feedMode })}
+              onUrl={(feedUrl) => setSources({ ...sources, feedUrl })}
+            />
+            <SourcePicker
+              label="RPC"
+              hint="Where the bot reads chain state and sends transactions."
+              mode={sources.rpcMode}
+              defaultUrl={sources.rpcDefault}
+              url={sources.rpcUrl}
+              onMode={(rpcMode) => setSources({ ...sources, rpcMode })}
+              onUrl={(rpcUrl) => setSources({ ...sources, rpcUrl })}
+            />
+          </div>
+          <div className="mt-4 flex justify-between">
+            <Button onClick={() => setStep(1)}>Back</Button>
+            <Button
+              variant="primary"
+              onClick={() => setStep(3)}
+              disabled={!sourcesOk(sources)}
+            >
+              Next
+            </Button>
+          </div>
+        </Card>
+      )}
+
+      {step === 3 && (
         <Card title="Name it">
           <div className="space-y-4">
             <Field
@@ -461,11 +606,34 @@ export default function AddBot({ rfqDefault = false }: { rfqDefault?: boolean })
                 onChange={(e) => setName(e.target.value)}
               />
             </Field>
+            <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+              <Field
+                label="Contact email"
+                hint="Used for the venue access request, so Textile can reach you."
+              >
+                <Input
+                  value={contact.email}
+                  inputMode="email"
+                  placeholder="you@example.com"
+                  onChange={(e) => setContact({ ...contact, email: e.target.value })}
+                />
+              </Field>
+              <Field label="WhatsApp (optional)">
+                <Input
+                  value={contact.whatsapp}
+                  inputMode="tel"
+                  placeholder="+234…"
+                  onChange={(e) =>
+                    setContact({ ...contact, whatsapp: e.target.value })
+                  }
+                />
+              </Field>
+            </div>
             <div className="flex justify-between">
-              <Button onClick={() => setStep(0)}>Back</Button>
+              <Button onClick={() => setStep(2)}>Back</Button>
               <Button
                 variant="primary"
-                onClick={() => setStep(2)}
+                onClick={() => setStep(4)}
                 disabled={name.trim().length === 0}
               >
                 Next
@@ -475,7 +643,7 @@ export default function AddBot({ rfqDefault = false }: { rfqDefault?: boolean })
         </Card>
       )}
 
-      {step === 2 && (
+      {step === 4 && (
         <Card title="Set up the operator wallet">
           <div className="space-y-4">
             <SignerFields value={signer} onChange={setSigner} />
@@ -509,7 +677,7 @@ export default function AddBot({ rfqDefault = false }: { rfqDefault?: boolean })
             {error && <Banner tone="danger">{error}</Banner>}
 
             <div className="flex justify-between">
-              <Button onClick={() => setStep(1)}>Back</Button>
+              <Button onClick={() => setStep(3)}>Back</Button>
               <Button
                 variant="primary"
                 busy={busy}
@@ -597,6 +765,119 @@ function TomlImport({
         </Button>
       </div>
     </>
+  )
+}
+
+/**
+ * The corridor template's defaults, read the same way `chainIdFromToml` does:
+ * a regex over the toml the wizard is about to write. Values may carry a
+ * trailing `# comment`, which the patterns stop before. First pool only —
+ * a fresh corridor has exactly one.
+ */
+function defaultsFromToml(toml: string): {
+  buyBps?: string
+  sellBps?: string
+  rpcUrl?: string
+  feedUrl?: string
+} {
+  const num = (key: string) =>
+    toml.match(new RegExp(`^\\s*${key}\\s*=\\s*([0-9]+(?:\\.[0-9]+)?)`, 'm'))?.[1]
+  const str = (key: string, from = 0) =>
+    toml.slice(from).match(new RegExp(`^\\s*${key}\\s*=\\s*"([^"]+)"`, 'm'))?.[1]
+  // [feed].url is the first `url =` after the [feed] header.
+  const feedAt = toml.search(/^\[feed\]/m)
+  return {
+    buyBps: num('buy_offset_bps'),
+    sellBps: num('sell_offset_bps'),
+    rpcUrl: str('rpc_url'),
+    feedUrl: feedAt >= 0 ? str('url', feedAt) : undefined,
+  }
+}
+
+function spreadsOk(s: { buy: Spread; sell: Spread }): boolean {
+  const ok = (v: string) => {
+    const n = Number(v.trim())
+    return v.trim() !== '' && Number.isFinite(n) && n >= 0
+  }
+  return ok(s.buy.value) && ok(s.sell.value)
+}
+
+function sourcesOk(s: SourcesState): boolean {
+  const ok = (mode: 'default' | 'own', def: string, own: string) =>
+    mode === 'default' ? def.trim() !== '' : isHttpUrl(own)
+  return (
+    ok(s.feedMode, s.feedDefault, s.feedUrl) &&
+    ok(s.rpcMode, s.rpcDefault, s.rpcUrl)
+  )
+}
+
+/** One source: Textile's default (shown, so the choice is informed) or your own. */
+function SourcePicker({
+  label,
+  hint,
+  mode,
+  defaultUrl,
+  url,
+  onMode,
+  onUrl,
+}: {
+  label: string
+  hint: string
+  mode: 'default' | 'own'
+  defaultUrl: string
+  url: string
+  onMode: (mode: 'default' | 'own') => void
+  onUrl: (url: string) => void
+}) {
+  const hasDefault = defaultUrl.trim() !== ''
+  const row = (active: boolean, disabled = false) =>
+    `flex items-start gap-3 rounded-lg border p-3 ${
+      disabled
+        ? 'cursor-not-allowed border-line-soft opacity-50'
+        : active
+          ? 'cursor-pointer border-accent bg-accent-tint'
+          : 'cursor-pointer border-line-soft hover:bg-hover'
+    }`
+  return (
+    <Field label={label} hint={hint}>
+      <div className="space-y-2">
+        <label className={row(mode === 'default', !hasDefault)}>
+          <input
+            type="radio"
+            name={`source-${label}`}
+            checked={mode === 'default'}
+            disabled={!hasDefault}
+            onChange={() => onMode('default')}
+            className="mt-1 accent-[var(--tx-accent)]"
+          />
+          <span className="min-w-0">
+            <span className="block font-bold">Textile default</span>
+            <span className="block break-all font-mono text-xs text-muted">
+              {hasDefault ? defaultUrl : 'No default for a custom corridor'}
+            </span>
+          </span>
+        </label>
+        <label className={row(mode === 'own')}>
+          <input
+            type="radio"
+            name={`source-${label}`}
+            checked={mode === 'own'}
+            onChange={() => onMode('own')}
+            className="mt-1 accent-[var(--tx-accent)]"
+          />
+          <span className="min-w-0 flex-1">
+            <span className="block font-bold">My own</span>
+            {mode === 'own' && (
+              <Input
+                value={url}
+                placeholder="https://…"
+                onChange={(e) => onUrl(e.target.value)}
+              />
+            )}
+          </span>
+        </label>
+      </div>
+    </Field>
   )
 }
 
